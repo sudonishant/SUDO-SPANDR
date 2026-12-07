@@ -20,6 +20,8 @@ import {
 } from '../lib/forensics';
 import { nlpScore, combineOverall } from '../lib/nlp';
 import { buildGovReport, openGovReport, reportGate } from '../lib/reportGov';
+import scoringRules from '../../shared/scoring_rules.json';
+import { scoreStatus } from '../lib/scorePresentation';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
@@ -31,9 +33,10 @@ const verdictTone = (status) => {
 
 /* ---------------------------------------------------------------- shared UI */
 
-export function ScoreMeter({ score = 0, status, label = 'RISK' }) {
+export function ScoreMeter({ score = 0, label = 'RISK' }) {
   const value = Math.max(0, Math.min(100, Number(score) || 0));
-  const tone = verdictTone(status || (value >= 70 ? 'HIGH' : value >= 40 ? 'REVIEW' : 'ok'));
+  const status = scoreStatus(value, scoringRules.thresholds);
+  const tone = verdictTone(status);
   const color = tone === 'danger' ? '#ff6b7a' : tone === 'warn' ? '#f3d37a' : '#9fe9bd';
   const r = 34;
   const circ = 2 * Math.PI * r;
@@ -161,11 +164,18 @@ function FileDrop({ accept, hint, onFile, busy }) {
       onDragOver={(e) => { e.preventDefault(); setOver(true); }}
       onDragLeave={() => setOver(false)}
       onDrop={(e) => { e.preventDefault(); setOver(false); const f = e.dataTransfer.files?.[0]; if (f) onFile(f); }}
-      onClick={() => inputRef.current?.click()}
+      onClick={() => { if (!busy) inputRef.current?.click(); }}
+      onKeyDown={(e) => {
+        if (!busy && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          inputRef.current?.click();
+        }
+      }}
       role="button"
-      tabIndex={0}
+      aria-disabled={busy}
+      tabIndex={busy ? -1 : 0}
     >
-      <input ref={inputRef} type="file" accept={accept} style={{ display: 'none' }} onChange={(e) => { const f = e.target.files?.[0]; if (f) onFile(f); }} />
+      <input ref={inputRef} type="file" accept={accept} style={{ display: 'none' }} onChange={(e) => { const f = e.target.files?.[0]; if (f) onFile(f); e.target.value = ''; }} />
       {busy ? <Loader2 size={22} className="spin" /> : <UploadCloud size={22} />}
       <strong>{hint}</strong>
       <span>drop a file or click to browse · analysed locally in this browser</span>
@@ -304,7 +314,7 @@ export function EmlScoreApp() {
       {data && (
         <>
           <div className="scorecard">
-            <ScoreMeter score={overall} status={data.threat?.status} />
+            <ScoreMeter score={overall} />
             <div className="scorecard__meta">
               <div><span>case</span><b>{data.case_id}</b></div>
               <div><span>format</span><b>{data.format_type}</b></div>
@@ -439,7 +449,7 @@ export function ContentLabApp() {
       {data && (
         <>
           <div className="scorecard">
-            <ScoreMeter score={overall} status={data.threat?.status} />
+            <ScoreMeter score={overall} />
             <div className="scorecard__meta">
               <div><span>case</span><b>{data.case_id}</b></div>
               <div><span>category</span><b>{data.category_analysis?.category_label || '—'}</b></div>
@@ -550,7 +560,7 @@ export function AttachLabApp() {
       {data && att && (
         <>
           <div className="scorecard">
-            <ScoreMeter score={overall} label="FILE RISK" status={att.risk_level === 'HIGH' ? 'HIGH RISK' : att.risk_level === 'MEDIUM' ? 'REVIEW' : 'NO MARKERS'} />
+            <ScoreMeter score={overall} label="FILE RISK" />
             <div className="scorecard__meta">
               <div><span>file</span><b>{att.filename}</b></div>
               <div><span>type (magic)</span><b>{att.detected_type || '—'}</b></div>

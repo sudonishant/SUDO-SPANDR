@@ -39,6 +39,10 @@ jobs:
         run: |
           python3 backend/api_smoke_test.py
 
+      - name: Run Backend Security Regression Tests
+        run: |
+          python3 backend/security_test.py
+
       - name: Run Comprehensive Feature Test Suite
         run: |
           python3 backend/test_all_new_features.py
@@ -52,6 +56,7 @@ jobs:
       - name: Install Node Dependencies & Build
         run: |
           npm ci || npm install
+          npm test
           npm run build
 
       - name: Verify Build Artifacts

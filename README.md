@@ -20,9 +20,11 @@
 
 ## 📌 Executive Summary
 
-**SUDO SPANDR SentinelMail** is an enterprise-grade digital email forensics, multi-hop transport tracing, and cyber threat triage ecosystem designed for law enforcement agencies, cyber crime investigation cells (CERT-In / Cyber Cells), and SOC analysts.
+**SUDO SPANDR SentinelMail** is an email evidence-triage workbench for analysts. Its browser and backend paths provide heuristic parsing and static inspection; configured integrations may add capabilities, but availability depends on deployment configuration.
 
-Traditional email security tools rely on blackbox cloud lookups or simple keyword matching. SentinelMail provides **deterministic, evidence-based triage** backed by cryptographic chain-of-custody, chronological RFC 5322 header reconstruction, true magic-byte payload carving, high-fidelity real-IP geodesic telemetry, and automated graph campaign correlation.
+**Current capability boundaries:** browser-side authentication results are shown as reported/unverified and do not change the score. The public serverless URL analyzer evaluates URL structure only and does not resolve or fetch user-supplied URLs. Scores are heuristic triage values—not probabilities, safety verdicts, legal certification, or proof of sender identity. Reports are analyst working documents, not court certificates. Optional backend services must be configured and independently verified before their output is treated as live evidence.
+
+The sections below include historical design context and are not a deployment guarantee. For current, verified behavior, use the implementation notes linked at the top and the capability status returned by the deployment.
 
 ---
 
@@ -61,7 +63,9 @@ Traditional email security tools rely on blackbox cloud lookups or simple keywor
 
 ---
 
-## 🚀 In-Depth Features & Technical Inner-Workings
+## 🚀 Historical Design Narrative (Not a Current Deployment Guarantee)
+
+The following section preserves earlier project goals and feature descriptions. Do not treat its claims, sample weights, diagrams, legal language, or deployment details as a statement that a feature is currently implemented, enabled, independently verified, or available in production.
 
 ### 1. Multi-Vector Intake Engine (4 Specialized Ingestion Modes)
 

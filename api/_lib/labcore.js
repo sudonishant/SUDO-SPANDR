@@ -178,15 +178,6 @@ export function attachmentAnalyze(buf, filename) {
   return report;
 }
 
-function isPrivateIp(ip) {
-  if (ip === '::1' || ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) return true;
-  const m = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (!m) return false;
-  const [a, b] = [Number(m[1]), Number(m[2])];
-  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) || (a === 169 && b === 254) || a === 0;
-}
-
 export async function urlAnalyze(rawUrl) {
   let url = (rawUrl || '').trim();
   if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
@@ -231,67 +222,17 @@ export async function urlAnalyze(rawUrl) {
   report.structure_signals = signals;
   findings.push(...signals);
 
-  // live fetch: redirect chain + page sniff (guarded; failure is fine)
-  const chain = [];
-  let body = '';
-  let headers = {};
-  try {
-    let current = url;
-    for (let hop = 0; hop < 6; hop++) {
-      const resp = await fetch(current, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(10_000),
-        headers: { 'User-Agent': 'Mozilla/5.0 (SPANDR Threat Lab - static inspection)' },
-      });
-      const loc = resp.headers.get('location') || '';
-      chain.push({ url: current, status: resp.status, location: loc });
-      headers = Object.fromEntries(resp.headers.entries());
-      if ([301, 302, 303, 307, 308].includes(resp.status) && loc) {
-        current = new URL(loc, current).toString();
-        if (isPrivateIp(new URL(current).hostname) && process.env.CYBERLAB_ALLOW_PRIVATE !== '1') {
-          findings.push('redirect points at a private address — chain stopped (policy)');
-          break;
-        }
-        continue;
-      }
-      body = (await resp.text()).slice(0, 200_000);
-      break;
-    }
-  } catch (e) {
-    findings.push(`fetch failed (target may be down or blocking): ${e.message}`);
-  }
-  if (chain.length > 1) {
-    findings.push(`redirect chain hops through ${chain.length} URLs (possible cloaking)`);
-    score += 15;
-  }
-  report.redirect_chain = chain;
-  report.headers = headers;
-
-  const bodyLow = body.toLowerCase();
-  const page = {};
-  if (/<input[^>]+type=["']password/.test(bodyLow)) {
-    page.password_field = true;
-    findings.push('page contains a password input field');
-    score += 20;
-  }
-  const title = body.match(/<title>(.*?)<\/title>/is);
-  page.title = title ? title[1].trim().slice(0, 120) : '';
-  page.obfuscation = ['eval(', 'unescape(', 'document.write(', 'atob(', '<iframe'].filter((m) => bodyLow.includes(m));
-  if (page.obfuscation.length) {
-    findings.push(`obfuscation/embedded-frame markers: ${page.obfuscation.join(', ')}`);
-    score += 15;
-  }
-  if (/meta[^>]+refresh/.test(bodyLow)) {
-    page.meta_refresh = true;
-    findings.push('meta-refresh redirect present');
-    score += 10;
-  }
-  report.page = page;
+  // Never fetch analyst-submitted URLs from this public serverless function.
+  // DNS rebinding and redirects make naïve check-then-fetch logic SSRF-prone.
+  report.live_fetch_available = false;
+  report.redirect_chain = [];
+  report.headers = {};
+  report.page = { status: 'not_fetched', reason: 'Live URL retrieval is disabled to prevent SSRF.' };
 
   report.findings = findings.length ? findings : ['no structural phishing markers observed — not a safety guarantee'];
   report.risk_score = Math.min(100, score);
   report.verdict = verdict(report.risk_score);
-  report.disclaimer = 'Link inspected from the analysis host, not the analyst\'s browser. Static + fetched-page evidence only.';
+  report.disclaimer = 'URL structure only. No DNS lookup, HTTP fetch, redirect/page inspection, or reputation lookup was performed; no safety conclusion can be drawn.';
   return report;
 }
 
