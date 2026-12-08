@@ -1,5 +1,5 @@
-import taxonomy from '../../shared/category_taxonomy.json';
-import scoringRules from '../../shared/scoring_rules.json';
+import taxonomy from '../../shared/category_taxonomy.json' with { type: 'json' };
+import scoringRules from '../../shared/scoring_rules.json' with { type: 'json' };
 
 const CATEGORY_DEFINITIONS = Object.fromEntries(taxonomy.categories.map((category) => [category.id, category]));
 const EMAIL_EXTENSIONS = ['eml', 'msg'];
@@ -208,7 +208,7 @@ function authenticationContext(headers = {}, sender = '') {
   return { pass_count: passMatches.length, dmarc_pass: dmarcPass, any_fail: anyFail, aligned_from_return_path: Boolean(fromDomain && returnDomain && organizationDomain(fromDomain) === organizationDomain(returnDomain)) };
 }
 
-function assessTextSignals({ subject, body, sender, urls, attachments, headerFindings, headers = {}, categoryId = 'unknown' }) {
+export function assessTextSignals({ subject, body, sender, urls, attachments, headerFindings, headers = {}, categoryId = 'unknown' }) {
   const text = `${subject}\n${body}`;
   const signals = [];
   const adjustments = [];
@@ -232,19 +232,18 @@ function assessTextSignals({ subject, body, sender, urls, attachments, headerFin
     baselineScore += finding.weight;
     signals.push({ ...finding, evidence: 'Observed in submitted headers' });
   });
-  let score = baselineScore;
+  const score = baselineScore;
   const auth = authenticationContext(headers, sender);
-  if (auth.pass_count >= 3) { score += scoringRules.authentication_adjustments.three_or_more_passes; adjustments.push({ label: 'Multiple receiver-reported authentication passes', points: scoringRules.authentication_adjustments.three_or_more_passes }); }
-  if (auth.dmarc_pass) { score += scoringRules.authentication_adjustments.dmarc_pass; adjustments.push({ label: 'DMARC reported pass', points: scoringRules.authentication_adjustments.dmarc_pass }); }
-  if (auth.aligned_from_return_path) { score += scoringRules.authentication_adjustments.aligned_from_return_path; adjustments.push({ label: 'From and Return-Path organizational domains align', points: scoringRules.authentication_adjustments.aligned_from_return_path }); }
-  if (auth.any_fail) { score += scoringRules.authentication_adjustments.any_fail; adjustments.push({ label: 'An authentication method reported fail/permerror', points: scoringRules.authentication_adjustments.any_fail }); }
-  const benignAdjustment = scoringRules.benign_context_adjustments[categoryId];
-  if (benignAdjustment) { score += benignAdjustment; adjustments.push({ label: `${categoryId} context adjustment`, points: benignAdjustment }); }
+  // Supplied auth headers and category labels are untrusted: report auth
+  // claims for review, but do not use them to lower the risk score.
+  const rawScore = score;
   const bounded = Math.max(scoringRules.limits.min, Math.min(scoringRules.limits.max, score));
   const status = bounded >= scoringRules.thresholds.high ? 'HIGH RISK' : bounded >= scoringRules.thresholds.review ? 'REVIEW' : 'NO HIGH-RISK SIGNALS OBSERVED';
   const positiveContributors = signals.map((signal) => ({ label: signal.label, points: Number(signal.weight || 0), evidence: signal.evidence || 'Observed in submitted evidence', source: signal.id || 'deterministic-rule' })).filter((item) => item.points > 0);
-  const deductions = adjustments.map((adjustment) => ({ label: adjustment.label, points: Number(adjustment.points || 0), evidence: 'Context adjustment from submitted authentication/category evidence', source: 'shared-scoring-rules' }));
-  return { risk_score: bounded, baseline_score: baselineScore, adjustments, authentication_context: auth, status, signals, score_breakdown: { positive_contributors: positiveContributors, deductions, positive_total: baselineScore, adjustment_total: deductions.reduce((total, item) => total + item.points, 0), final_score: bounded, formula: `${baselineScore} observed points ${deductions.length ? `plus ${deductions.map((item) => item.points).join(' + ')} adjustments` : ''} = ${bounded} final triage score` }, note: scoringRules.confidence_note };
+  const deductions = [];
+  const adjustmentTotal = 0;
+  const formula = `${baselineScore} observed points + 0 adjustments = ${rawScore} raw score; clamped to ${scoringRules.limits.min}–${scoringRules.limits.max} = ${bounded} final triage score`;
+  return { risk_score: bounded, baseline_score: baselineScore, adjustments, authentication_context: auth, status, signals, score_breakdown: { positive_contributors: positiveContributors, deductions, positive_total: baselineScore, adjustment_total: adjustmentTotal, raw_score: rawScore, final_score: bounded, formula }, note: scoringRules.confidence_note };
 }
 
 const CATEGORY_RULES = {

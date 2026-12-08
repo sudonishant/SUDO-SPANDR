@@ -367,9 +367,21 @@ def web_analyze(url: str, deep: bool = False) -> Dict[str, Any]:
                               "checks": [], "forms": [], "comments": [],
                               "paths": [], "flags": []}
 
+    class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            redirected = urllib.parse.urlparse(newurl)
+            if redirected.scheme not in {"http", "https"}:
+                raise urllib.error.HTTPError(newurl, 403, "Prohibited redirect scheme", headers, fp)
+            allowed, redirect_reason = _guard_target(redirected.hostname or "")
+            if not allowed:
+                raise urllib.error.HTTPError(newurl, 403, f"Blocked redirect destination: {redirect_reason}", headers, fp)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(SafeRedirectHandler())
+
     def fetch(u: str) -> Tuple[int, Dict[str, str], str]:
         req = urllib.request.Request(u, headers={"User-Agent": "SPANDR-CyberLab/1.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with opener.open(req, timeout=10) as resp:
             body = resp.read(200_000).decode(errors="replace")
             return resp.status, dict(resp.headers), body
 
@@ -422,9 +434,8 @@ def web_analyze(url: str, deep: bool = False) -> Dict[str, Any]:
         except Exception:
             continue
 
-    if shutil.which("whatweb"):
-        rc, ww = _run(["whatweb", "--color=never", "-a", "3", url], timeout=45)
-        result["whatweb"] = ww[:4000]
+    # Do not delegate to external URL scanners here: their redirect and DNS
+    # behavior would bypass the destination checks above. Use the guarded fetcher.
     return result
 
 

@@ -21,7 +21,7 @@ SCORING_PATH = Path(__file__).resolve().parents[3] / "shared" / "scoring_rules.j
 try:
     SCORING = json.loads(SCORING_PATH.read_text(encoding="utf-8"))
 except (FileNotFoundError, json.JSONDecodeError):
-    SCORING = {"thresholds": {"review": 35, "high": 70}, "content_weights": {"url_review": 8, "attachment": 22}, "authentication_adjustments": {}, "benign_context_adjustments": {}, "limits": {"min": 0, "max": 100}}
+    SCORING = {"thresholds": {"review": 35, "high": 70}, "content_weights": {"url_review": 8, "attachment": 22}, "authentication_scoring": "reported_only_without_trust", "limits": {"min": 0, "max": 100}}
 
 RULES = {
     "phishing_bec": [
@@ -74,44 +74,38 @@ def authentication_context(headers: Dict[str, Any] | None = None, sender: str = 
     return {"pass_count": len(pass_matches), "dmarc_pass": dmarc_pass, "any_fail": any_fail, "aligned_from_return_path": bool(from_domain and return_domain and organization_domain(from_domain) == organization_domain(return_domain))}
 
 
-def calculate_threat_score(category_id: str, category_points: float, urls: Iterable[Dict[str, Any]] | None = None, attachments: Iterable[Dict[str, Any]] | None = None, header_findings: Iterable[Dict[str, Any]] | None = None, headers: Dict[str, Any] | None = None, sender: str = "", category_evidence: Iterable[Dict[str, Any]] | None = None) -> Dict[str, Any]:
+def calculate_threat_score(urls: Iterable[Dict[str, Any]] | None = None, attachments: Iterable[Dict[str, Any]] | None = None, header_findings: Iterable[Dict[str, Any]] | None = None, headers: Dict[str, Any] | None = None, sender: str = "") -> Dict[str, Any]:
     urls = list(urls or [])
     attachments = list(attachments or [])
     header_findings = list(header_findings or [])
-    category_evidence = list(category_evidence or [])
-    positive_contributors = [{"label": item.get("label", "Category signal"), "points": float(item.get("points", 0)), "evidence": item.get("source", "Category rule matched"), "source": item.get("source", "category-rule")} for item in category_evidence if float(item.get("points", 0)) > 0]
+    positive_contributors = []
     extra_contributors = []
     url_weight = SCORING.get("content_weights", {}).get("url_review", 8)
     attachment_weight = SCORING.get("content_weights", {}).get("attachment", 22)
     for item in urls:
-        if item.get("risk") == "REVIEW" and category_id != "phishing_bec":
+        if item.get("risk") == "REVIEW":
             extra_contributors.append({"label": f"URL requires review: {item.get('domain', 'unknown domain')}", "points": url_weight, "evidence": "; ".join(item.get("reasons", [])) or "URL structure", "source": "url-review"})
     for item in attachments:
-        if str(item.get("risk_level", "")).upper() != "LOW" and category_id != "malware_related":
+        if str(item.get("risk_level", "")).upper() != "LOW":
             extra_contributors.append({"label": f"Attachment requires review: {item.get('filename', 'unnamed file')}", "points": min(attachment_weight, float(item.get("risk_score", 0))), "evidence": "; ".join(item.get("findings", [])), "source": "attachment-static-check"})
     for item in header_findings:
         extra_contributors.append({"label": item.get("label", "Header finding"), "points": float(item.get("weight", 0)), "evidence": "Observed in submitted headers", "source": "header-check"})
     positive_contributors.extend(extra_contributors)
-    baseline = float(category_points or 0) + sum(item["points"] for item in extra_contributors)
+    # Classification points are intentionally separate from the threat score.
+    baseline = sum(item["points"] for item in extra_contributors)
     adjustments = []
     score = baseline
+    # Authentication-Results, Received-SPF, Return-Path, and category labels
+    # are submitted evidence and may be forged. Report auth details for review,
+    # but do not apply negative context deductions without independent proof.
     auth = authentication_context(headers, sender)
-    auth_adjustments = SCORING.get("authentication_adjustments", {})
-    if auth["pass_count"] >= 3:
-        points = auth_adjustments.get("three_or_more_passes", -24); score += points; adjustments.append({"label": "Multiple receiver-reported authentication passes", "points": points})
-    if auth["dmarc_pass"]:
-        points = auth_adjustments.get("dmarc_pass", -8); score += points; adjustments.append({"label": "DMARC reported pass", "points": points})
-    if auth["aligned_from_return_path"]:
-        points = auth_adjustments.get("aligned_from_return_path", -8); score += points; adjustments.append({"label": "From and Return-Path organizational domains align", "points": points})
-    if auth["any_fail"]:
-        points = auth_adjustments.get("any_fail", 24); score += points; adjustments.append({"label": "An authentication method reported fail/permerror", "points": points})
-    benign_points = SCORING.get("benign_context_adjustments", {}).get(category_id)
-    if benign_points:
-        score += benign_points; adjustments.append({"label": f"{category_id} context adjustment", "points": benign_points})
     limits = SCORING.get("limits", {"min": 0, "max": 100})
+    raw_score = round(score, 1)
     final_score = round(max(limits.get("min", 0), min(limits.get("max", 100), score)), 1)
     deduction_total = round(sum(float(item.get("points", 0)) for item in adjustments), 1)
-    return {"risk_score": final_score, "baseline_score": round(baseline, 1), "adjustments": adjustments, "authentication_context": auth, "score_breakdown": {"positive_contributors": positive_contributors, "deductions": [{"label": item["label"], "points": item["points"], "evidence": "Context adjustment from submitted authentication/category evidence", "source": "shared-scoring-rules"} for item in adjustments], "positive_total": round(baseline, 1), "adjustment_total": deduction_total, "final_score": final_score, "formula": f"{round(baseline, 1)} observed points plus {deduction_total} adjustments = {final_score} final triage score"}}
+    formula = (f"{round(baseline, 1)} observed points + {deduction_total} adjustments = {raw_score} raw score; "
+               f"clamped to {limits.get('min', 0)}–{limits.get('max', 100)} = {final_score} final triage score")
+    return {"risk_score": final_score, "baseline_score": round(baseline, 1), "adjustments": adjustments, "authentication_context": auth, "score_breakdown": {"positive_contributors": positive_contributors, "deductions": [], "positive_total": round(baseline, 1), "adjustment_total": deduction_total, "raw_score": raw_score, "final_score": final_score, "formula": formula}}
 
 
 def _category_evidence(category_id: str, text: str) -> List[Dict[str, Any]]:

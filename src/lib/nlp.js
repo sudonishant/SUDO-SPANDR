@@ -311,7 +311,7 @@ export function nlpScore({ subject = '', body = '', urls = [], attachments = [] 
     semantic,
     intents,
     combined,
-    verdict: combined >= 70 ? 'HIGH RISK' : combined >= 40 ? 'REVIEW' : 'NO HIGH-RISK SIGNALS OBSERVED',
+    verdict: combined >= 70 ? 'HIGH RISK' : combined >= 35 ? 'REVIEW' : 'NO HIGH-RISK SIGNALS OBSERVED',
   };
 }
 

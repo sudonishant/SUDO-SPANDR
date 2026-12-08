@@ -2,10 +2,11 @@ import os
 from pathlib import Path
 
 from app.core.attachment_carver import disassemble_attachment
-from app.core.category_engine import classify_mail
+from app.core.category_engine import calculate_threat_score, classify_mail
 from app.core.openrouter_client import _extract_message_content, _parse_structured_content, _validate_model_result
 from app.core.parser_engine import parse_eml_stream
-from app.main import _auth_snapshot, _build_result, app
+from app.main import _auth_snapshot, _build_result, _read_upload_bounded, app
+from app.config import settings
 
 routes = {route.path for route in app.routes}
 assert "/api/v1/ai-review" in routes
@@ -34,6 +35,14 @@ assert result["alert_level"] in {"critical", "review"}
 assert result["confidence"] <= 98
 assert "probability" in result["confidence_label"]
 
+# Category classification points are descriptive and remain separate from the
+# threat ledger unless an independent risk contributor is present.
+category_only = classify_mail("One-time security code", "Your OTP code is 123456", "service@example.test")
+assert category_only["points"] > 0
+category_ledger = calculate_threat_score()
+assert category_ledger["risk_score"] == 0
+assert category_ledger["score_breakdown"]["positive_contributors"] == []
+
 high = _build_result(
     "URGENT: verify your account immediately",
     "security@example.test",
@@ -50,7 +59,15 @@ assert breakdown["positive_total"] == high["threat"]["baseline_score"]
 assert breakdown["final_score"] == high["threat"]["risk_score"]
 assert breakdown["positive_contributors"]
 assert any(item["points"] > 0 for item in breakdown["positive_contributors"])
-assert any(item["points"] < 0 for item in breakdown["deductions"])
+assert not any("authentication" in item["label"].lower() or "dmarc" in item["label"].lower() for item in breakdown["deductions"])
+
+# Receiver authentication headers in submitted evidence are untrusted: forged
+# passes/alignment must not decrease the risk score.
+from app.main import _build_result
+common = ("URGENT verify your account", "victim@example.test", "", "Confirm your password immediately", {}, "test.eml", b"", {}, [])
+plain_score = _build_result(*common, is_raw=True)["threat"]["risk_score"]
+forged_score = _build_result(*common[:4], {"authentication-results": "mx; spf=pass dkim=pass dmarc=pass arc=pass", "return-path": "victim@example.test"}, *common[5:], is_raw=True)["threat"]["risk_score"]
+assert forged_score == plain_score, (plain_score, forged_score)
 
 pdf = disassemble_attachment("receipt.pdf", b"%PDF-1.7\nplain test bytes")
 assert pdf["detected_type"] == "PDF"
@@ -94,5 +111,31 @@ empty = disassemble_attachment("empty.bin", b"")
 assert empty["size_bytes"] == 0
 assert empty["shannon_entropy"] == 0.0
 assert empty["magic_bytes"].startswith("Not available")
+
+# The upload reader rejects over-limit input after bounded chunk reads.
+import asyncio
+class FakeUpload:
+    def __init__(self, data):
+        self.data, self.offset, self.closed = data, 0, False
+    async def read(self, size):
+        chunk = self.data[self.offset:self.offset + size]
+        self.offset += len(chunk)
+        return chunk
+    async def close(self):
+        self.closed = True
+
+old_limit = settings.MAX_UPLOAD_BYTES
+settings.MAX_UPLOAD_BYTES = 4
+try:
+    assert asyncio.run(_read_upload_bounded(FakeUpload(b"abcd"))) == b"abcd"
+    too_large = FakeUpload(b"abcde")
+    try:
+        asyncio.run(_read_upload_bounded(too_large))
+        raise AssertionError("oversized upload was accepted")
+    except Exception as exc:
+        assert getattr(exc, "status_code", None) == 413
+        assert too_large.closed
+finally:
+    settings.MAX_UPLOAD_BYTES = old_limit
 
 print("backend API/category/parser/score-ledger/attachment smoke test passed")

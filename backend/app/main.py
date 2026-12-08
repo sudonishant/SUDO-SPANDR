@@ -85,6 +85,23 @@ class ClipboardRequest(BaseModel):
     text: str = Field(default="", max_length=50_000)
 
 
+async def _read_upload_bounded(file: UploadFile) -> bytes:
+    """Read uploads in bounded chunks and reject as soon as the configured cap is crossed."""
+    chunks: List[bytes] = []
+    total = 0
+    limit = settings.MAX_UPLOAD_BYTES
+    while True:
+        chunk = await file.read(min(64 * 1024, limit - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            await file.close()
+            raise HTTPException(status_code=413, detail=f"File exceeds the {limit} byte upload limit.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _url_items(text: str) -> List[Dict[str, Any]]:
     values = []
     seen = set()
@@ -263,8 +280,8 @@ def _header_findings(headers: Dict[str, str], sender: str, reply_to: str, is_raw
     return findings
 
 
-def _threat_score(category: Dict[str, Any], urls: List[Dict[str, Any]], attachments: List[Dict[str, Any]], header_findings: List[Dict[str, Any]], headers: Dict[str, str], sender: str) -> Dict[str, Any]:
-    return calculate_threat_score(category.get("category_id", "unknown"), category.get("points", 0), urls, attachments, header_findings, headers, sender, category.get("evidence_points", []))
+def _threat_score(urls: List[Dict[str, Any]], attachments: List[Dict[str, Any]], header_findings: List[Dict[str, Any]], headers: Dict[str, str], sender: str) -> Dict[str, Any]:
+    return calculate_threat_score(urls, attachments, header_findings, headers, sender)
 
 
 def _canonical_bytes(subject: str, sender: str, recipient: str, body: str, headers: Dict[str, str]) -> bytes:
@@ -306,8 +323,7 @@ def _build_result(
             "weight": ev.get("weight", 20)
         })
 
-    category_candidate = classify_mail(subject, body, sender, headers=headers, urls=urls, attachments=attachments, threat_score=0)
-    score_details = _threat_score(category_candidate, urls, attachments, header_findings, headers, sender)
+    score_details = _threat_score(urls, attachments, header_findings, headers, sender)
     score = score_details["risk_score"]
     category = classify_mail(subject, body, sender, headers=headers, urls=urls, attachments=attachments, threat_score=score)
     payload = raw_bytes if raw_bytes else _canonical_bytes(subject, sender, recipient, body, headers)
@@ -700,9 +716,7 @@ async def gateway_milter_check(req: RawEmailAnalyzeRequest) -> Dict[str, Any]:
 @app.post(f"{settings.API_V1_STR}/attachment")
 async def analyze_attachment_endpoint(file: UploadFile = File(...)) -> Dict[str, Any]:
     filename = file.filename or "standalone-file"
-    content = await file.read()
-    if len(content) > settings.MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail=f"File exceeds the {settings.MAX_UPLOAD_BYTES} byte upload limit.")
+    content = await _read_upload_bounded(file)
     
     report = disassemble_attachment(filename, content)
     sha256 = report.get("sha256") or hashlib.sha256(content).hexdigest()
@@ -728,9 +742,7 @@ async def analyze_attachment_endpoint(file: UploadFile = File(...)) -> Dict[str,
 async def upload_email(file: UploadFile = File(...)) -> Dict[str, Any]:
     filename = file.filename or "uploaded.eml"
     extension = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
-    content = await file.read()
-    if len(content) > settings.MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail=f"File exceeds the {settings.MAX_UPLOAD_BYTES} byte upload limit.")
+    content = await _read_upload_bounded(file)
     
     if extension != "eml" and extension != "msg":
         # Handle standalone attachment automatically
