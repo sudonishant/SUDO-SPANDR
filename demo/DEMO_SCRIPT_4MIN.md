@@ -1,9 +1,9 @@
-# 🎙️ SUDO SPANDR — 4-Minute Winning Judge Demo Script
+# 🎙️ SUDO SPANDR — 
 ### SIH 2026 Problem Statement #26106 | Team SUDO SPANDR
 
 ---
 
-## ⏱️ MINUTE 1 (0:00 - 1:00) — The Problem & Instant Intake
+## ⏱️ — The Problem & Instant Intake
 **Speaker Action:** Stand tall, open browser to `sudospandrsce.vercel.app` (or local instance). Hold up phone or click sample email button.
 
 > **Spoken:**
@@ -15,7 +15,7 @@
 
 ---
 
-## ⏱️ MINUTE 2 (1:00 - 2:00) — Deep Forensics & Truthful Cryptography
+## ⏱️  Deep Forensics & Truthful Cryptography
 **Speaker Action:** Click on **Hop Flow & Geolocation**, then click **SPF / DKIM / DMARC** tab.
 
 > **Spoken:**
@@ -27,7 +27,7 @@
 
 ---
 
-## ⏱️ MINUTE 3 (2:00 - 3:00) — MITRE ATT&CK & Enterprise Gateway Enforcement
+## ⏱️ MITRE ATT&CK & Enterprise Gateway Enforcement
 **Speaker Action:** Click on **Tactics & MITRE ATT&CK** tab. Show the AI Copilot and download Navigator layer button. Then switch to Gateway Simulator.
 
 > **Spoken:**
@@ -41,7 +41,7 @@
 
 ---
 
-## ⏱️ MINUTE 4 (3:00 - 4:00) — Indic Multilingual AI, DPDP Act PII Redaction & Blockchain Notary
+## ⏱️ Indic Multilingual AI, DPDP Act PII Redaction & Blockchain Notary
 **Speaker Action:** Load `05_hindi_electricity_phishing.eml`. Show the Indic Threat card, PII Redaction toggles, and Polygon Amoy verification.
 
 > **Spoken:**
