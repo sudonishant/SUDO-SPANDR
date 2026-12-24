@@ -195,8 +195,8 @@ services.n6082.vnc
 Please see our other documents for how to integrate noVNC in your own software,
 or deploying the noVNC application in production environments:
 
-* [Embedding](docs/EMBEDDING.md) - For the noVNC application
-* [Library](docs/LIBRARY.md) - For the noVNC JavaScript library
+* [Embedding](https://github.com/novnc/noVNC/blob/master/docs/EMBEDDING.md) - For the noVNC application
+* [Library](https://github.com/novnc/noVNC/blob/master/docs/LIBRARY.md) - For the noVNC JavaScript library
 
 
 ### Authors/Contributors

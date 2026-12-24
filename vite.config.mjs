@@ -60,8 +60,8 @@ const localApiProxy = {
   },
 }
 
-// Dev/preview servers accept the sandbox preview host so the app can be opened
-// from the workspace viewer as well as from localhost.
+const viteHost = process.env.VITE_HOST || '127.0.0.1'
+
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -71,15 +71,13 @@ export default defineConfig({
   },
   server: {
     port: 5173,
-    host: '0.0.0.0',
+    host: viteHost,
     strictPort: false,
-    allowedHosts: true,
     headers: browserIsolationHeaders,
     proxy: localApiProxy,
   },
   preview: {
-    host: '0.0.0.0',
-    allowedHosts: true,
+    host: viteHost,
     headers: browserIsolationHeaders,
     proxy: localApiProxy,
   },

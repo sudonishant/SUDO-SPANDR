@@ -9,15 +9,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
 import subprocess
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -83,6 +85,50 @@ class SandboxNavigateRequest(BaseModel):
 
 class ClipboardRequest(BaseModel):
     text: str = Field(default="", max_length=50_000)
+
+
+def _constant_time_token_match(supplied: str, expected: str) -> bool:
+    if not expected or not supplied:
+        return False
+    return hmac.compare_digest(
+        hashlib.sha256(supplied.encode("utf-8")).digest(),
+        hashlib.sha256(expected.encode("utf-8")).digest(),
+    )
+
+
+def _extract_bearer_or_header_token(headers: Any, query_token: str = "") -> str:
+    auth_header = str(headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    header_token = str(headers.get("x-sandbox-token") or "").strip()
+    if header_token:
+        return header_token
+    return str(query_token or "").strip()
+
+
+def _require_sandbox_auth(request: Request) -> None:
+    expected = os.getenv("SANDBOX_AUTH_TOKEN", "").strip() or settings.SANDBOX_AUTH_TOKEN
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="Sandbox authentication is not configured (set SANDBOX_AUTH_TOKEN).",
+        )
+    supplied = _extract_bearer_or_header_token(request.headers)
+    if not _constant_time_token_match(supplied, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized sandbox request.")
+
+
+def _spawn_detached(cmd: List[str], env: Dict[str, str]) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    threading.Thread(target=proc.wait, daemon=True).start()
+    return proc
 
 
 def _url_items(text: str) -> List[Dict[str, Any]]:
@@ -814,7 +860,7 @@ def get_honeypots() -> Dict[str, Any]:
     return {"status": "not_configured", "honeypots": [], "message": "Honeypot telemetry is not connected in the web-only deployment."}
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/navigate")
+@app.post(f"{settings.API_V1_STR}/sandbox/navigate", dependencies=[Depends(_require_sandbox_auth)])
 async def sandbox_navigate(req: SandboxNavigateRequest) -> Dict[str, Any]:
     target = req.url.strip()
     if not target:
@@ -831,7 +877,7 @@ async def sandbox_navigate(req: SandboxNavigateRequest) -> Dict[str, Any]:
         )
 
     try:
-        subprocess.Popen(
+        _spawn_detached(
             ["chromium", "--user-data-dir=/tmp/vnc_chromium", "--disable-gpu", "--disable-dev-shm-usage", "--window-size=1280,720", "--window-position=0,0", "--start-maximized", target],
             env={**dict(os.environ), "DISPLAY": ":99"}
         )
@@ -846,16 +892,17 @@ async def sandbox_navigate(req: SandboxNavigateRequest) -> Dict[str, Any]:
         return {"status": "error", "message": str(e), "navigated_url": target}
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/app/{{app_name}}")
+@app.post(f"{settings.API_V1_STR}/sandbox/app/{{app_name}}", dependencies=[Depends(_require_sandbox_auth)])
 async def sandbox_launch_app(app_name: str) -> Dict[str, Any]:
     env = {**dict(os.environ), "DISPLAY": ":99"}
+    home_dir = os.path.expanduser("~")
     cmd_map = {
-        "files": ["thunar", "/home/nee/Desktop"],
+        "files": ["thunar", home_dir],
         "terminal": ["qterminal"],
         "editor": ["mousepad"],
         "pdf": ["atril"],
         "image": ["ristretto"],
-        "browser": ["chromium", "--no-sandbox", "--user-data-dir=/tmp/vnc_chromium", "--disable-gpu", "--disable-software-rasterizer", "--disable-dev-shm-usage", "https://www.google.com"],
+        "browser": ["chromium", "--user-data-dir=/tmp/vnc_chromium", "--disable-gpu", "--disable-software-rasterizer", "--disable-dev-shm-usage", "https://www.google.com"],
         "labshell": ["xterm", "-fa", "monospace", "-fs", "11", "-title", "CyberLab shell", "-e", "bash", "-l"],
         "xterm": ["xterm", "-fa", "monospace", "-fs", "11"],
     }
@@ -864,7 +911,7 @@ async def sandbox_launch_app(app_name: str) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Unsupported sandbox tool '{app_name}'")
     
     try:
-        subprocess.Popen(cmd, env=env)
+        _spawn_detached(cmd, env=env)
         return {"status": "success", "app": app_name, "command": cmd[0], "display": ":99"}
     except Exception as e:
         return {"status": "error", "message": str(e), "app": app_name}
@@ -1016,26 +1063,32 @@ def export_stix_bundle(case_id: str) -> Dict[str, Any]:
     }
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/clipboard")
+@app.post(f"{settings.API_V1_STR}/sandbox/clipboard", dependencies=[Depends(_require_sandbox_auth)])
 async def sandbox_clipboard(req: ClipboardRequest) -> Dict[str, Any]:
+    p = None
     try:
         p = subprocess.Popen(
             ["xclip", "-selection", "clipboard"],
             env={**dict(os.environ), "DISPLAY": ":99"},
             stdin=subprocess.PIPE
         )
-        p.communicate(input=req.text.encode('utf-8'))
+        p.communicate(input=req.text.encode('utf-8'), timeout=5)
         return {"status": "success", "length": len(req.text), "message": "Copied to virtual PC clipboard"}
+    except subprocess.TimeoutExpired:
+        if p is not None:
+            p.kill()
+            p.wait()
+        return {"status": "error", "message": "xclip timed out"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/restart")
+@app.post(f"{settings.API_V1_STR}/sandbox/restart", dependencies=[Depends(_require_sandbox_auth)])
 async def sandbox_restart() -> Dict[str, Any]:
     try:
-        subprocess.run(["pkill", "-9", "-f", "chromium.*vnc_chromium"], env={**dict(os.environ), "DISPLAY": ":99"})
-        subprocess.Popen(
-            ["chromium", "--no-sandbox", "--user-data-dir=/tmp/vnc_chromium", "--disable-gpu", "--disable-software-rasterizer", "--disable-dev-shm-usage", "--window-size=1200,660", "--window-position=40,30", "https://www.google.com", "https://mail.google.com"],
+        subprocess.run(["pkill", "-9", "-f", "chromium.*vnc_chromium"], env={**dict(os.environ), "DISPLAY": ":99"}, timeout=5)
+        _spawn_detached(
+            ["chromium", "--user-data-dir=/tmp/vnc_chromium", "--disable-gpu", "--disable-software-rasterizer", "--disable-dev-shm-usage", "--window-size=1200,660", "--window-position=40,30", "https://www.google.com", "https://mail.google.com"],
             env={**dict(os.environ), "DISPLAY": ":99"}
         )
         return {"status": "success", "message": "Virtual desktop browser restarted clean"}
@@ -1053,33 +1106,33 @@ def create_honeypot(req: HoneypotCreateRequest) -> Dict[str, Any]:
 # =============================================================================
 
 
-@app.get(f"{settings.API_V1_STR}/sandbox/lab/toolbox")
+@app.get(f"{settings.API_V1_STR}/sandbox/lab/toolbox", dependencies=[Depends(_require_sandbox_auth)])
 def lab_toolbox() -> Dict[str, Any]:
     """Which analysis tools this host actually has (real binaries vs builtin engines)."""
     return cyberlab_engine.tool_status()
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/lab/portscan")
+@app.post(f"{settings.API_V1_STR}/sandbox/lab/portscan", dependencies=[Depends(_require_sandbox_auth)])
 def lab_portscan(req: LabPortscanRequest) -> Dict[str, Any]:
     return cyberlab_engine.port_scan(req.target.strip(), req.mode)
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/lab/recon")
+@app.post(f"{settings.API_V1_STR}/sandbox/lab/recon", dependencies=[Depends(_require_sandbox_auth)])
 def lab_recon(req: LabReconRequest) -> Dict[str, Any]:
     return cyberlab_engine.recon(req.target.strip(), req.action)
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/lab/hashcrack")
+@app.post(f"{settings.API_V1_STR}/sandbox/lab/hashcrack", dependencies=[Depends(_require_sandbox_auth)])
 def lab_hashcrack(req: LabHashRequest) -> Dict[str, Any]:
     return cyberlab_engine.hash_crack(req.hash, req.wordlist)
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/lab/webanalyze")
+@app.post(f"{settings.API_V1_STR}/sandbox/lab/webanalyze", dependencies=[Depends(_require_sandbox_auth)])
 def lab_webanalyze(req: LabWebRequest) -> Dict[str, Any]:
     return cyberlab_engine.web_analyze(req.url, deep=req.deep)
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/lab/pcap")
+@app.post(f"{settings.API_V1_STR}/sandbox/lab/pcap", dependencies=[Depends(_require_sandbox_auth)])
 async def lab_pcap(request: Request) -> Dict[str, Any]:
     data, filename = await _lab_read_file(request, "capture.pcap")
     return cyberlab_engine.pcap_analyze(data, filename=filename)
@@ -1112,20 +1165,20 @@ async def _lab_read_file(request: Request, default_name: str) -> tuple:
 
 # --- Email Threat Lab: attachment & link analysis with automation -------------
 
-@app.post(f"{settings.API_V1_STR}/sandbox/lab/attachment")
+@app.post(f"{settings.API_V1_STR}/sandbox/lab/attachment", dependencies=[Depends(_require_sandbox_auth)])
 async def lab_attachment(request: Request) -> Dict[str, Any]:
     """Deep static analysis of one email attachment (carver + strings + format dives)."""
     data, filename = await _lab_read_file(request, "attachment.bin")
     return cyberlab_engine.attachment_lab(data, filename)
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/lab/url")
+@app.post(f"{settings.API_V1_STR}/sandbox/lab/url", dependencies=[Depends(_require_sandbox_auth)])
 def lab_url(req: LabWebRequest) -> Dict[str, Any]:
     """Deep link analysis: structure heuristics, DNS, redirect chain, page sniff, TLS."""
     return cyberlab_engine.url_lab(req.url)
 
 
-@app.post(f"{settings.API_V1_STR}/sandbox/lab/auto-triage")
+@app.post(f"{settings.API_V1_STR}/sandbox/lab/auto-triage", dependencies=[Depends(_require_sandbox_auth)])
 async def lab_auto_triage(request: Request) -> Dict[str, Any]:
     """One-click automated pipeline: .eml or raw file -> attachments + links -> full triage.
     Accepts multipart (file + urls form field) OR JSON {eml_b64|eml_text, files[], urls[]}."""
@@ -1155,14 +1208,24 @@ async def lab_auto_triage(request: Request) -> Dict[str, Any]:
     else:
         body = await request.json()
         if body.get("eml_b64"):
-            eml_bytes = base64.b64decode(body["eml_b64"])
+            try:
+                eml_bytes = base64.b64decode(body["eml_b64"], validate=True)
+            except Exception:
+                raise HTTPException(status_code=400, detail="eml_b64 is not valid base64")
+            if len(eml_bytes) > 50 * 1024 * 1024:
+                raise HTTPException(status_code=400, detail="file too large (50 MB max)")
         elif body.get("eml_text"):
             eml_bytes = body["eml_text"].encode("utf-8", "replace")
+            if len(eml_bytes) > 50 * 1024 * 1024:
+                raise HTTPException(status_code=400, detail="file too large (50 MB max)")
         for f in body.get("files") or []:
             try:
-                files.append((f.get("filename") or "attachment.bin", base64.b64decode(f.get("file_b64") or "")))
+                decoded = base64.b64decode(f.get("file_b64") or "", validate=True)
             except Exception:
-                continue
+                raise HTTPException(status_code=400, detail="file_b64 is not valid base64")
+            if len(decoded) > 50 * 1024 * 1024:
+                raise HTTPException(status_code=400, detail="file too large (50 MB max)")
+            files.append((f.get("filename") or "attachment.bin", decoded))
         url_list = [str(u).strip() for u in (body.get("urls") or []) if str(u).strip()][:20]
     if not eml_bytes and not files and not url_list:
         raise HTTPException(status_code=400, detail="provide an .eml, an attachment, or at least one URL")
@@ -1173,6 +1236,18 @@ async def lab_auto_triage(request: Request) -> Dict[str, Any]:
 @app.websocket("/novnc/websockify")
 async def novnc_websocket_proxy(websocket: WebSocket):
     """Multiplex noVNC RFB TCP socket directly over FastAPI WebSocket on a single port."""
+    origin = (websocket.headers.get("origin") or "").strip()
+    if not origin or origin not in settings.ALLOWED_ORIGINS:
+        await websocket.close(code=1008)
+        return
+    expected = os.getenv("SANDBOX_AUTH_TOKEN", "").strip() or settings.SANDBOX_AUTH_TOKEN
+    supplied = _extract_bearer_or_header_token(
+        websocket.headers,
+        websocket.query_params.get("token", ""),
+    )
+    if not _constant_time_token_match(supplied, expected):
+        await websocket.close(code=1008)
+        return
     subprotocols = websocket.headers.get("sec-websocket-protocol", "")
     chosen_subproto = "binary" if "binary" in subprotocols else None
     if chosen_subproto:
@@ -1239,9 +1314,15 @@ async def novnc_websocket_proxy(websocket: WebSocket):
 
 
 # Mount noVNC static web assets directly onto the same FastAPI web server
-novnc_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "novnc"))
-if os.path.exists(novnc_dir):
-    app.mount("/novnc", StaticFiles(directory=novnc_dir, html=True), name="novnc")
+for _candidate_novnc in (
+    os.path.join(DIST_DIR, "novnc"),
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "public", "novnc")),
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "novnc")),
+    "/usr/share/novnc",
+):
+    if os.path.isdir(_candidate_novnc):
+        app.mount("/novnc", StaticFiles(directory=_candidate_novnc, html=True), name="novnc")
+        break
 
 # Serve the compiled workspace bundle (hashed CSS/JS) next to the FastAPI routes.
 dist_assets_dir = os.path.join(DIST_DIR, "assets")

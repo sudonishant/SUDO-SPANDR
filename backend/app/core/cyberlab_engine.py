@@ -34,6 +34,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    from app.core.web_sandbox_engine import is_safe_public_destination
+except ImportError:
+    from backend.app.core.web_sandbox_engine import is_safe_public_destination
+
 TOOL_BINS = {
     "nmap": "nmap",
     "whois": "whois",
@@ -114,18 +119,35 @@ def _run(cmd: List[str], timeout: int = 60) -> Tuple[int, str]:
         return -1, f"{cmd[0]}: {exc}"
 
 
+FORBIDDEN_HOSTS = {
+    "localhost",
+    "metadata.google.internal",
+    "instance-data",
+    "metadata.local",
+}
+CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+ALLOWED_WORDLIST_DIRS = [
+    "/opt/cyberlab/wordlists",
+    "/usr/share/wordlists",
+    "/usr/share/john",
+]
+MAX_WORDLIST_BYTES = 10 * 1024 * 1024
+
+
 def _guard_target(target: str) -> Tuple[bool, str]:
     """Block cloud-metadata / link-local always; private + loopback only in the lab."""
-    host = target.strip()
+    host = target.strip().lower()
     if not host:
         return False, "empty target"
     host = host.split("/")[0]
+    if host in FORBIDDEN_HOSTS or host.endswith(".internal") or host.endswith(".local"):
+        return False, f"access to internal/metadata host '{host}' is permanently blocked"
     try:
         if _hostname_re.match(host):
             infos = socket.getaddrinfo(host, None)
-            addrs = {info[4][0] for info in infos}
+            addrs = {info[4][0].split("%", 1)[0] for info in infos}
         else:
-            addrs = {str(ipaddress.ip_address(host))}
+            addrs = {str(ipaddress.ip_address(host.split("%", 1)[0]))}
     except ValueError:
         return False, f"invalid target '{target}'"
     except socket.gaierror as exc:
@@ -134,12 +156,51 @@ def _guard_target(target: str) -> Tuple[bool, str]:
     allow_private = os.environ.get("CYBERLAB_ALLOW_PRIVATE", "0") == "1"
     for addr in addrs:
         ip = ipaddress.ip_address(addr)
-        if ip.is_link_local or ip.is_multicast or ip in ipaddress.ip_network("0.0.0.0/8"):
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified or (ip.version == 4 and ip in ipaddress.ip_network("0.0.0.0/8")):
             return False, f"{addr} is link-local/metadata space — permanently blocked"
-        if not allow_private and (ip.is_loopback or ip.is_private or ip.is_reserved):
+        if not allow_private and (
+            ip.is_loopback
+            or ip.is_private
+            or ip.is_reserved
+            or (ip.version == 4 and ip in CGNAT_NETWORK)
+        ):
             return False, (f"{addr} is a private/loopback destination — enable "
                            "CYBERLAB_ALLOW_PRIVATE=1 inside the lab container to scan lab targets")
     return True, ""
+
+
+def _guard_url(url: str) -> Tuple[bool, str]:
+    """Validate URL scheme and destination host against SSRF policy."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception as exc:
+        return False, f"malformed URL: {exc}"
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False, f"prohibited scheme '{parsed.scheme}'"
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return False, "empty hostname"
+    if os.environ.get("CYBERLAB_ALLOW_PRIVATE", "0") == "1":
+        return _guard_target(host)
+    is_safe, reason, _ = is_safe_public_destination(url)
+    return is_safe, reason
+
+
+class _LabSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validates every HTTP redirect target against SSRF policy."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        ok, reason = _guard_url(newurl)
+        if not ok:
+            raise urllib.error.HTTPError(newurl, 403, f"SSRF Blocked redirect: {reason}", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevents urllib from auto-following redirects so hops can be inspected manually."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _parse_nmap_xml(xml: str) -> List[Dict[str, Any]]:
@@ -223,18 +284,19 @@ def _safe_serv(port: int) -> bool:
 
 def recon(target: str, action: str) -> Dict[str, Any]:
     """whois / dig / ping / traceroute / http-headers with socket+urllib fallbacks."""
-    ok, reason = _guard_target(target)
-    if not ok and action != "headers":
-        return {"error": reason, "target": target, "action": action}
-    if action == "headers" and target.startswith("http"):
+    if action == "headers" and target.startswith(("http://", "https://")):
         url = target
+        ok, reason = _guard_url(url)
     else:
+        ok, reason = _guard_target(target)
         url = f"http://{target}"
+    if not ok:
+        return {"error": reason, "target": target, "action": action}
 
     binaries = {"whois": ["whois", target], "dig": ["dig", "+noall", "+answer", target, "A"],
                 "ping": ["ping", "-c", "4", target],
                 "traceroute": ["traceroute", "-m", "15", "-w", "2", target],
-                "headers": ["curl", "-sI", "-m", "15", url]}
+                "headers": ["curl", "-sI", "--max-redirs", "0", "-m", "15", url]}
     if action in binaries and shutil.which(binaries[action][0]):
         rc, out = _run(binaries[action], timeout=45)
         if out.strip():
@@ -261,7 +323,8 @@ def recon(target: str, action: str) -> Dict[str, Any]:
         try:
             req = urllib.request.Request(url, method="GET",
                                          headers={"User-Agent": "SPANDR-CyberLab/1.0"})
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            opener = urllib.request.build_opener(_LabSafeRedirectHandler)
+            with opener.open(req, timeout=12) as resp:
                 head = [f"HTTP/1.1 {resp.status} {resp.reason}"]
                 head += [f"{k}: {v}" for k, v in resp.headers.items()]
                 return {"target": target, "action": action, "engine": "builtin urllib",
@@ -301,15 +364,37 @@ def _dict_attack(h: str, words: List[str]) -> Tuple[Optional[str], Optional[str]
     return None, None
 
 
+def _resolve_allowed_wordlist(wordlist_path: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    if not wordlist_path:
+        return None, None
+    extra_dir = os.environ.get("CYBERLAB_WORDLIST_DIR", "").strip()
+    allowed_dirs = list(ALLOWED_WORDLIST_DIRS) + ([extra_dir] if extra_dir else [])
+    real_path = os.path.realpath(wordlist_path)
+    for base in allowed_dirs:
+        real_base = os.path.realpath(base)
+        try:
+            if os.path.commonpath([real_path, real_base]) == real_base:
+                return real_path, None
+        except ValueError:
+            continue
+    return None, "wordlist_path is outside allowed wordlist directories"
+
+
 def hash_crack(hash_str: str, wordlist_path: Optional[str] = None) -> Dict[str, Any]:
     h = hash_str.strip()
     if not h:
         return {"error": "empty hash"}
+    safe_wordlist, wl_err = _resolve_allowed_wordlist(wordlist_path)
+    if wl_err:
+        return {"error": wl_err}
     identify = [t for p, t in HASH_RULES if re.match(p, h)]
     words = BUILTIN_WORDLIST
-    if wordlist_path and os.path.isfile(wordlist_path):
+    if safe_wordlist and os.path.isfile(safe_wordlist):
         try:
-            words = open(wordlist_path, errors="ignore").read().splitlines() or words
+            if os.path.getsize(safe_wordlist) > MAX_WORDLIST_BYTES:
+                return {"error": f"wordlist exceeds {MAX_WORDLIST_BYTES} byte limit"}
+            with open(safe_wordlist, errors="ignore") as fh:
+                words = fh.read().splitlines() or words
         except Exception:
             pass
 
@@ -323,7 +408,7 @@ def hash_crack(hash_str: str, wordlist_path: Optional[str] = None) -> Dict[str, 
             fh.write(h + "\n")
             hashfile = fh.name
         try:
-            _run(["john", "--wordlist=" + (wordlist_path or "/usr/share/john/password.lst"),
+            _run(["john", "--wordlist=" + (safe_wordlist or "/usr/share/john/password.lst"),
                   "--format=" + fmt, hashfile], timeout=90)
             rc, shown = _run(["john", "--show", "--format=" + fmt, hashfile], timeout=15)
             m = re.search(rf"{re.escape(h)}:(\S+)", shown)
@@ -369,7 +454,8 @@ def web_analyze(url: str, deep: bool = False) -> Dict[str, Any]:
 
     def fetch(u: str) -> Tuple[int, Dict[str, str], str]:
         req = urllib.request.Request(u, headers={"User-Agent": "SPANDR-CyberLab/1.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        opener = urllib.request.build_opener(_LabSafeRedirectHandler)
+        with opener.open(req, timeout=10) as resp:
             body = resp.read(200_000).decode(errors="replace")
             return resp.status, dict(resp.headers), body
 
@@ -776,12 +862,17 @@ def url_lab(raw_url: str) -> Dict[str, Any]:
     if tld in SUSPICIOUS_TLDS:
         signals.append(f"budget/abuse-prone TLD .{tld}")
         score += 15
+    first_label = labels[0].lower() if labels else ""
     brand_hit = next((b for b in BRAND_KEYWORDS if b in host.lower()), None)
-    if brand_hit and brand_hit not in host.lower().split(".")[0:1] and host.lower().split(".")[0] != brand_hit:
-        if re.search(r"[0-9]", labels[0] if labels else "") or (labels and labels[0] != brand_hit):
-            if labels and labels[0] != brand_hit and brand_hit in labels[0]:
-                signals.append(f"brand keyword '{brand_hit}' inside a look-alike hostname (typosquat)")
-                score += 30
+    for brand in BRAND_KEYWORDS:
+        if brand in first_label and first_label != brand:
+            signals.append(f"brand keyword '{brand}' inside a look-alike hostname (typosquat)")
+            score += 30
+            break
+        if brand in host.lower() and brand not in first_label:
+            signals.append(f"brand keyword '{brand}' buried in subdomain of unrelated domain")
+            score += 20
+            break
     if re.search(r"(login|verify|secure|update|account|signin|webscr|confirm)", url, re.I):
         signals.append("credential-phishing style path keywords")
         score += 15
@@ -794,7 +885,8 @@ def url_lab(raw_url: str) -> Dict[str, Any]:
     report["structure_signals"] = signals
     findings.extend(signals)
 
-    # layer 2 — DNS
+    # layer 2 — DNS & SSRF guard
+    url_safe, guard_reason = _guard_url(url)
     try:
         infos = socket.getaddrinfo(host, None)
         addrs = sorted({i[4][0] for i in infos})
@@ -805,25 +897,50 @@ def url_lab(raw_url: str) -> Dict[str, Any]:
         score += 10
         addrs = []
 
+    if not url_safe:
+        findings.append(f"blocked by SSRF/egress policy: {guard_reason}")
+        report["blocked"] = True
+        report["error"] = guard_reason
+        report["redirect_chain"] = []
+        report["headers"] = {}
+        report["page"] = {}
+        report["findings"] = findings
+        report["risk_score"] = min(100, max(score, 85))
+        report["verdict"] = _verdict(report["risk_score"])
+        report["disclaimer"] = ("Link blocked before network fetch by SSRF/egress policy. "
+                                "Static structure evidence only.")
+        return report
+
     # layer 3 — HTTP redirect chain + page sniff (the "open it safely" part)
     chain: List[Dict[str, Any]] = []
     body = ""
     final_headers: Dict[str, str] = {}
+    no_redirect_opener = urllib.request.build_opener(_NoRedirectHandler)
     try:
         current = url
-        for hop in range(6):
+        for _hop in range(6):
+            hop_safe, hop_reason = _guard_url(current)
+            if not hop_safe:
+                findings.append(f"redirect points at a blocked/private address — chain stopped ({hop_reason})")
+                break
             req = urllib.request.Request(current, headers={
                 "User-Agent": "Mozilla/5.0 (SPANDR Threat Lab — static inspection)"})
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                hop_info = {"url": current, "status": resp.status,
-                            "location": resp.headers.get("Location", "")}
-                chain.append(hop_info)
-                final_headers = dict(resp.headers)
-                body = resp.read(200_000).decode(errors="replace")
+            try:
+                with no_redirect_opener.open(req, timeout=12) as resp:
+                    loc = resp.headers.get("Location", "")
+                    chain.append({"url": current, "status": resp.status, "location": loc})
+                    final_headers = dict(resp.headers)
+                    body = resp.read(200_000).decode(errors="replace")
+                    break
+            except urllib.error.HTTPError as exc:
+                loc = exc.headers.get("Location", "") if exc.headers else ""
+                chain.append({"url": current, "status": exc.code, "location": loc})
+                final_headers = dict(exc.headers) if exc.headers else {}
+                if exc.code in (301, 302, 303, 307, 308) and loc:
+                    current = urllib.parse.urljoin(current, loc)
+                    continue
+                findings.append(f"HTTP error {exc.code} during fetch")
                 break
-    except urllib.error.HTTPError as exc:
-        chain.append({"url": url, "status": exc.code, "location": exc.headers.get("Location", "")})
-        findings.append(f"HTTP error {exc.code} during fetch")
     except Exception as exc:
         findings.append(f"fetch failed (target may be down or blocking): {exc}")
 
@@ -868,9 +985,6 @@ def url_lab(raw_url: str) -> Dict[str, Any]:
 
     # layer 5 — TLS certificate (real openssl when present)
     if parsed.scheme == "https" and host and shutil.which("openssl"):
-        rc, out = _run(["openssl", "s_client", "-connect", f"{host}:443", "-servername", host],
-                       timeout=10)
-        # s_client needs stdin close — use a different path:
         try:
             cert_pem = ssl.get_server_certificate((host, 443), timeout=8)
             with tempfile.NamedTemporaryFile("w", delete=False) as fh:

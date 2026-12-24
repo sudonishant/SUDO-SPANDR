@@ -112,7 +112,78 @@ def test_ssrf_protection():
     is_safe_pub, reason_pub, ip_pub = is_safe_public_destination("https://93.184.216.34")
     assert is_safe_pub, f"Legitimate public URL should pass validation: {reason_pub}"
     assert ip_pub == "93.184.216.34"
+
+    # Verify IPv4-mapped IPv6 loopback is also blocked
+    is_safe_v6, _, _ = is_safe_public_destination("http://[::ffff:127.0.0.1]/")
+    assert not is_safe_v6, "IPv4-mapped IPv6 loopback must be blocked!"
     print(f"✓ Passed: SSRF protection blocked {len(prohibited_urls)} prohibited targets, validated public target.")
+
+
+def test_cyberlab_ssrf_and_wordlist_allowlist():
+    """Verify CyberLab SSRF guards (url_lab, recon headers, web_analyze) and wordlist allowlist."""
+    from app.core import cyberlab_engine
+
+    for bad_url in (
+        "http://127.0.0.1:8000/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://localhost/admin",
+    ):
+        res_url = cyberlab_engine.url_lab(bad_url)
+        assert res_url.get("blocked") is True, f"url_lab should block {bad_url}"
+
+        res_recon = cyberlab_engine.recon(bad_url, "headers")
+        assert "error" in res_recon, f"recon headers should block {bad_url}"
+
+        res_web = cyberlab_engine.web_analyze(bad_url)
+        assert "error" in res_web, f"web_analyze should block {bad_url}"
+
+    # Wordlist path outside allowlist must be rejected
+    wl_res = cyberlab_engine.hash_crack("5f4dcc3b5aa765d61d8327deb882cf99", "/etc/passwd")
+    assert "error" in wl_res and "allowed" in wl_res["error"]
+    print("✓ Passed: CyberLab SSRF guards and wordlist allowlist enforced.")
+
+
+def test_sandbox_auth_and_xss_hardening():
+    """Verify FastAPI sandbox endpoints fail closed without token and web_sandbox_engine avoids innerHTML XSS."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.web_sandbox_engine import inspect_url_dom_and_headers
+
+    client = TestClient(app)
+    orig_token = os.environ.get("SANDBOX_AUTH_TOKEN")
+    try:
+        os.environ.pop("SANDBOX_AUTH_TOKEN", None)
+        r_unconf = client.get("/api/v1/sandbox/lab/toolbox")
+        assert r_unconf.status_code == 503, f"Expected 503 when token unset, got {r_unconf.status_code}"
+
+        os.environ["SANDBOX_AUTH_TOKEN"] = "test-sandbox-secret-token-12345"
+        r_noauth = client.post("/api/v1/sandbox/app/labshell")
+        assert r_noauth.status_code == 401
+
+        r_ok = client.get(
+            "/api/v1/sandbox/lab/toolbox",
+            headers={"Authorization": "Bearer test-sandbox-secret-token-12345"},
+        )
+        assert r_ok.status_code == 200
+
+        r_bad_b64 = client.post(
+            "/api/v1/sandbox/lab/auto-triage",
+            headers={"Authorization": "Bearer test-sandbox-secret-token-12345"},
+            json={"eml_b64": "!!!not-valid-base64!!!"},
+        )
+        assert r_bad_b64.status_code == 400
+    finally:
+        if orig_token is None:
+            os.environ.pop("SANDBOX_AUTH_TOKEN", None)
+        else:
+            os.environ["SANDBOX_AUTH_TOKEN"] = orig_token
+
+    # Verify web_sandbox_engine no longer uses toast.innerHTML or wildcard postMessage
+    engine_src = (backend_dir / "app" / "core" / "web_sandbox_engine.py").read_text(encoding="utf-8")
+    assert "toast.innerHTML" not in engine_src
+    assert "postMessage(" in engine_src and ", '*')" not in engine_src
+    print("✓ Passed: Sandbox auth fail-closed, base64 validation, and DOM XSS hardening.")
 
 
 def test_supabase_graceful_handling():
@@ -135,5 +206,7 @@ if __name__ == "__main__":
     test_no_hardcoded_secrets()
     test_cypher_injection_prevention()
     test_ssrf_protection()
+    test_cyberlab_ssrf_and_wordlist_allowlist()
+    test_sandbox_auth_and_xss_hardening()
     test_supabase_graceful_handling()
     print("\n🎉 ALL CRITICAL SECURITY & VULNERABILITY TESTS PASSED SUCCESSFULLY!")

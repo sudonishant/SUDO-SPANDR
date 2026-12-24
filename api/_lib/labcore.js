@@ -3,6 +3,8 @@
 // no execution, explicit uncertainty in every verdict.
 
 import crypto from 'crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 
 const SUSPICIOUS_STRINGS = [
   'powershell', 'cmd.exe', 'wscript.shell', 'createobject', 'autoopen',
@@ -178,13 +180,99 @@ export function attachmentAnalyze(buf, filename) {
   return report;
 }
 
-function isPrivateIp(ip) {
-  if (ip === '::1' || ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) return true;
+function parseIpv4(ip) {
   const m = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (!m) return false;
-  const [a, b] = [Number(m[1]), Number(m[2])];
-  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) || (a === 169 && b === 254) || a === 0;
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some((o) => o < 0 || o > 255)) return null;
+  return octets;
+}
+
+function unwrapIpv4Mapped(ip) {
+  const clean = String(ip || '').trim().toLowerCase().split('%')[0];
+  if (clean.startsWith('::ffff:')) {
+    const tail = clean.slice(7);
+    if (parseIpv4(tail)) return tail;
+    const hexParts = tail.split(':');
+    if (hexParts.length === 2 && hexParts.every((p) => /^[0-9a-f]{1,4}$/.test(p))) {
+      const hi = parseInt(hexParts[0], 16);
+      const lo = parseInt(hexParts[1], 16);
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
+  return clean;
+}
+
+export function isAlwaysBlockedIp(rawIp) {
+  const ip = unwrapIpv4Mapped(rawIp);
+  const v4 = parseIpv4(ip);
+  if (v4) {
+    const [a, b] = v4;
+    return a === 0 || (a === 169 && b === 254) || a >= 224;
+  }
+  return ip === '::' || ip.startsWith('fe80:') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb') || ip.startsWith('ff');
+}
+
+export function isPrivateIp(rawIp) {
+  const ip = unwrapIpv4Mapped(rawIp);
+  if (isAlwaysBlockedIp(ip)) return true;
+  const v4 = parseIpv4(ip);
+  if (v4) {
+    const [a, b] = v4;
+    return (
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    );
+  }
+  return ip === '::1' || ip.startsWith('fc') || ip.startsWith('fd');
+}
+
+const FORBIDDEN_HOSTNAMES = new Set([
+  'localhost',
+  'metadata.google.internal',
+  'instance-data',
+  'metadata.local',
+]);
+
+export async function isSafeUrlTarget(targetUrl) {
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch (e) {
+    return { safe: false, reason: `malformed URL: ${e.message}` };
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    return { safe: false, reason: `prohibited scheme ${parsed.protocol}` };
+  }
+  const hostname = (parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!hostname) return { safe: false, reason: 'missing hostname' };
+  if (FORBIDDEN_HOSTNAMES.has(hostname) || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+    return { safe: false, reason: `prohibited internal/metadata host '${hostname}'` };
+  }
+  const allowPrivate = process.env.CYBERLAB_ALLOW_PRIVATE === '1';
+  if (net.isIP(hostname)) {
+    if (isAlwaysBlockedIp(hostname) || (!allowPrivate && isPrivateIp(hostname))) {
+      return { safe: false, reason: `prohibited IP destination '${hostname}'` };
+    }
+    return { safe: true, reason: '' };
+  }
+  try {
+    const addrs = await dns.lookup(hostname, { all: true });
+    if (!addrs || !addrs.length) {
+      return { safe: false, reason: `DNS resolution returned no addresses for '${hostname}'` };
+    }
+    for (const entry of addrs) {
+      if (isAlwaysBlockedIp(entry.address) || (!allowPrivate && isPrivateIp(entry.address))) {
+        return { safe: false, reason: `resolved IP ${entry.address} for '${hostname}' is prohibited` };
+      }
+    }
+    return { safe: true, reason: '' };
+  } catch (e) {
+    return { safe: false, reason: `DNS resolution failed for '${hostname}': ${e.message}` };
+  }
 }
 
 export async function urlAnalyze(rawUrl) {
@@ -235,30 +323,38 @@ export async function urlAnalyze(rawUrl) {
   const chain = [];
   let body = '';
   let headers = {};
-  try {
-    let current = url;
-    for (let hop = 0; hop < 6; hop++) {
-      const resp = await fetch(current, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(10_000),
-        headers: { 'User-Agent': 'Mozilla/5.0 (SPANDR Threat Lab - static inspection)' },
-      });
-      const loc = resp.headers.get('location') || '';
-      chain.push({ url: current, status: resp.status, location: loc });
-      headers = Object.fromEntries(resp.headers.entries());
-      if ([301, 302, 303, 307, 308].includes(resp.status) && loc) {
-        current = new URL(loc, current).toString();
-        if (isPrivateIp(new URL(current).hostname) && process.env.CYBERLAB_ALLOW_PRIVATE !== '1') {
-          findings.push('redirect points at a private address — chain stopped (policy)');
+  const initialGuard = await isSafeUrlTarget(url);
+  if (!initialGuard.safe) {
+    findings.push(`blocked by SSRF/egress policy: ${initialGuard.reason}`);
+    report.blocked = true;
+    report.error = initialGuard.reason;
+  } else {
+    try {
+      let current = url;
+      for (let hop = 0; hop < 6; hop++) {
+        const hopGuard = await isSafeUrlTarget(current);
+        if (!hopGuard.safe) {
+          findings.push(`redirect points at a private/prohibited address — chain stopped (${hopGuard.reason})`);
           break;
         }
-        continue;
+        const resp = await fetch(current, {
+          redirect: 'manual',
+          signal: AbortSignal.timeout(10_000),
+          headers: { 'User-Agent': 'Mozilla/5.0 (SPANDR Threat Lab - static inspection)' },
+        });
+        const loc = resp.headers.get('location') || '';
+        chain.push({ url: current, status: resp.status, location: loc });
+        headers = Object.fromEntries(resp.headers.entries());
+        if ([301, 302, 303, 307, 308].includes(resp.status) && loc) {
+          current = new URL(loc, current).toString();
+          continue;
+        }
+        body = (await resp.text()).slice(0, 200_000);
+        break;
       }
-      body = (await resp.text()).slice(0, 200_000);
-      break;
+    } catch (e) {
+      findings.push(`fetch failed (target may be down or blocking): ${e.message}`);
     }
-  } catch (e) {
-    findings.push(`fetch failed (target may be down or blocking): ${e.message}`);
   }
   if (chain.length > 1) {
     findings.push(`redirect chain hops through ${chain.length} URLs (possible cloaking)`);
@@ -303,15 +399,52 @@ export function extractFromEml(emlText) {
     date: (emlText.match(/^Date:\s*(.*)$/im) || [])[1] || '',
   };
   const attachments = [];
-  // base64 attachments: Content-Disposition: attachment; filename="x" ... <b64 block>
-  const re = /Content-Disposition:[^\n]*filename="?([^";\n]+)"?[\s\S]*?(?:Content-Transfer-Encoding:\s*base64\s*\n+)([\s\S]*?)(?:\n--|\n\n[A-Z-]+:|$)/gi;
-  let m;
-  while ((m = re.exec(emlText)) !== null) {
-    const b64 = m[2].replace(/\s+/g, '');
-    if (b64.length > 8) {
-      try { attachments.push({ filename: m[1].trim(), data_b64: b64 }); } catch (e) { /* skip */ }
+  // Linear-time MIME attachment scan (avoids nested quantifier ReDoS)
+  const lines = emlText.split(/\r?\n/);
+  let inDisp = false;
+  let dispFilename = '';
+  let isBase64 = false;
+  let inBody = false;
+  let b64Lines = [];
+  const flushAttachment = () => {
+    if (dispFilename && isBase64 && b64Lines.length) {
+      const b64 = b64Lines.join('').replace(/\s+/g, '');
+      if (b64.length > 8) {
+        attachments.push({ filename: dispFilename, data_b64: b64 });
+      }
+    }
+    inDisp = false;
+    dispFilename = '';
+    isBase64 = false;
+    inBody = false;
+    b64Lines = [];
+  };
+  for (const line of lines) {
+    if (line.startsWith('--')) {
+      flushAttachment();
+      continue;
+    }
+    if (!inBody) {
+      if (line === '') {
+        if (dispFilename && isBase64) inBody = true;
+        else { inDisp = false; dispFilename = ''; isBase64 = false; }
+        continue;
+      }
+      if (/^Content-Disposition:/i.test(line)) {
+        inDisp = true;
+        const fnMatch = line.match(/filename="?([^";\r\n]+)"?/i);
+        if (fnMatch) dispFilename = fnMatch[1].trim();
+      } else if (inDisp && /^\s/.test(line) && !dispFilename) {
+        const fnMatch = line.match(/filename="?([^";\r\n]+)"?/i);
+        if (fnMatch) dispFilename = fnMatch[1].trim();
+      } else if (/^Content-Transfer-Encoding:\s*base64\b/i.test(line)) {
+        isBase64 = true;
+      }
+    } else {
+      b64Lines.push(line);
     }
   }
+  flushAttachment();
   const urls = [...new Set((emlText.match(/https?:\/\/[^\s"'<>\\)]+/gi) || []).map((u) => u.replace(/[.,;)\]}]+$/, '')))];
   return { meta, attachments, urls };
 }
@@ -438,10 +571,22 @@ export function pcapAnalyze(buf, filename) {
 
 
 
-export async function handleAttachment(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function applyCors(req, res) {
+  const allowed = (process.env.ALLOWED_ORIGINS || 'http://localhost:5173')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  const origin = req.headers?.origin || '';
+  if (origin && allowed.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS, POST');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+}
+
+export async function handleAttachment(req, res) {
+  applyCors(req, res);
   if (req.method === 'OPTIONS') { res.status(200).end(); return; }
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'method_not_allowed', detail: 'POST a file as {filename, file_b64}.' });
@@ -464,9 +609,7 @@ export async function handleAttachment(req, res) {
 
 
 export async function handleUrl(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS, POST');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  applyCors(req, res);
   if (req.method === 'OPTIONS') { res.status(200).end(); return; }
 
   let url = '';
@@ -489,9 +632,7 @@ export async function handleUrl(req, res) {
 
 
 export async function handleAutoTriage(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS, POST');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  applyCors(req, res);
   if (req.method === 'OPTIONS') { res.status(200).end(); return; }
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'method_not_allowed', detail: 'POST {eml_b64 | files | urls}.' });
@@ -520,9 +661,7 @@ export async function handleAutoTriage(req, res) {
 
 
 export async function handlePcap(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS, POST');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  applyCors(req, res);
   if (req.method === 'OPTIONS') { res.status(200).end(); return; }
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'method_not_allowed', detail: 'POST {filename, file_b64}.' });
@@ -541,9 +680,7 @@ export async function handlePcap(req, res) {
 /* ---------- /toolbox ---------- */
 // GET /api/v1/sandbox/lab/toolbox — which analysis engines this deployment has
 export async function handleToolbox(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS, POST');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  applyCors(req, res);
   if (req.method === 'OPTIONS') { res.status(200).end(); return; }
   return res.status(200).json({
     guest_image: 'spandr-sbx-cyberlab',

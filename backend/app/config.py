@@ -10,5 +10,6 @@ class Settings:
     API_V1_STR: str = "/api/v1"
     ALLOWED_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",") if origin.strip()]
     MAX_UPLOAD_BYTES: int = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+    SANDBOX_AUTH_TOKEN: str = os.getenv("SANDBOX_AUTH_TOKEN", "").strip()
 
 settings = Settings()

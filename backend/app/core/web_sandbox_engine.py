@@ -64,7 +64,9 @@ def is_safe_public_destination(target_url: str) -> Tuple[bool, str, Optional[str
         if not primary_ip:
             primary_ip = raw_ip
         try:
-            ip_obj = ipaddress.ip_address(raw_ip)
+            ip_obj = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+            if getattr(ip_obj, "ipv4_mapped", None) is not None:
+                ip_obj = ip_obj.ipv4_mapped
         except ValueError:
             return False, f"Invalid IP address format: {raw_ip}", primary_ip
 
@@ -476,8 +478,8 @@ def _inject_safety_hud(sanitized: str, target_url: str, resolved_ip: str, is_cre
                 e.preventDefault();
                 e.stopPropagation();
                 const destination = targetLink.href;
-                try {
-                    window.parent.postMessage({ type: 'SANDBOX_NAVIGATE', url: destination }, '*');
+                try:
+                    window.parent.postMessage({ type: 'SANDBOX_NAVIGATE', url: destination }, window.location.origin);
                 } catch(err) {}
                 window.location.href = '/api/v1/sandbox/preview-frame?url=' + encodeURIComponent(destination);
             }
@@ -502,12 +504,24 @@ def _inject_safety_hud(sanitized: str, target_url: str, resolved_ip: str, is_cre
                         username: enteredUser,
                         hasPassword: Boolean(passField),
                         action: form.action || window.location.href
-                    }, '*');
+                    }, window.location.origin);
                 } catch(err) {}
                 
                 const toast = document.createElement('div');
                 toast.style.cssText = 'position:fixed;top:45px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,0.96);color:#38bdf8;border:2px solid #38bdf8;padding:12px 18px;border-radius:10px;z-index:2147483647;box-shadow:0 12px 30px rgba(0,0,0,0.8);font-family:sans-serif;font-size:12px;text-align:center;max-width:92%;backdrop-filter:blur(10px);';
-                toast.innerHTML = '🛡️ <strong>Air-Gap Login Authenticated:</strong><br><span style="color:#34d399;">Simulated session active. Credentials safely contained in Sandbox Vault.</span><br><small style="color:#94a3b8;">User: ' + enteredUser + '</small>';
+                const titleEl = document.createElement('strong');
+                titleEl.textContent = '🛡️ Air-Gap Login Authenticated:';
+                const statusEl = document.createElement('span');
+                statusEl.style.color = '#34d399';
+                statusEl.textContent = 'Simulated session active. Credentials safely contained in Sandbox Vault.';
+                const userEl = document.createElement('small');
+                userEl.style.color = '#94a3b8';
+                userEl.textContent = 'User: ' + enteredUser;
+                toast.appendChild(titleEl);
+                toast.appendChild(document.createElement('br'));
+                toast.appendChild(statusEl);
+                toast.appendChild(document.createElement('br'));
+                toast.appendChild(userEl);
                 document.body.appendChild(toast);
                 setTimeout(() => { toast.remove(); }, 3500);
                 return false;
@@ -521,7 +535,7 @@ def _inject_safety_hud(sanitized: str, target_url: str, resolved_ip: str, is_cre
                 const searchUrl = action.split('?')[0] + '?' + params.toString();
                 e.preventDefault();
                 try {
-                    window.parent.postMessage({ type: 'SANDBOX_NAVIGATE', url: searchUrl }, '*');
+                    window.parent.postMessage({ type: 'SANDBOX_NAVIGATE', url: searchUrl }, window.location.origin);
                 } catch(err) {}
                 window.location.href = '/api/v1/sandbox/preview-frame?url=' + encodeURIComponent(searchUrl);
             }

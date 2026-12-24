@@ -9,6 +9,8 @@ WORKDIR /build
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
 COPY index.html vite.config.mjs ./
+COPY public ./public
+COPY shared ./shared
 COPY src ./src
 RUN npm run build
 
@@ -85,7 +87,7 @@ autorestart=true
 priority=300
 
 [program:websockify]
-command=websockify --web /usr/share/novnc 7861 127.0.0.1:5999
+command=websockify --web /usr/share/novnc 127.0.0.1:7861 127.0.0.1:5999
 autorestart=true
 priority=400
 
